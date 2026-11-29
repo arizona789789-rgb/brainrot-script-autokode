@@ -1,5 +1,5 @@
 -- language: Luau, file: brainrot_menu.lua, target: Roblox (Executor / Solara & standard HTTP/UI APIs)
--- *Скрипт скрывает Trade Request и окно Trade на время сессии с Sdolk0, выкладывает брейнротов по убыванию дохода/с и нажимает READY, затем ACCEPT*
+-- *Фильтрует чужих игроков с сервера/лидербордов, собирает только брейнроты игрока и работает без агрессивного спама/кика*
 
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
@@ -16,9 +16,9 @@ local Config = {
 	AutoAcceptRequest = true,
 	AutoOfferSorted = true,
 	AutoReadyAndAccept = true,
-	OfferDelay = 0.14,
-	StageDelay = 0.35,
-	ReadyToAcceptWait = 1.2,
+	OfferDelay = 0.16,
+	StageDelay = 0.4,
+	ReadyToAcceptWait = 1.25,
 }
 
 local function get_http_request()
@@ -52,6 +52,23 @@ local function is_uuid_like(str)
 	return string.match(s, "^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") ~= nil
 end
 
+local function is_player_or_flag_noise(str)
+	local s = tostring(str or "")
+	if s == "" then
+		return true
+	end
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if s == plr.Name or s == plr.DisplayName or string.find(s, plr.Name, 1, true) or string.find(s, plr.DisplayName, 1, true) then
+			return true
+		end
+	end
+	-- Отсекаем строки с эмодзи-флагами/регионами и короткие теги игроков
+	if string.find(s, "[\240-\244][\128-\191][\128-\191][\128-\191]") then
+		return true
+	end
+	return false
+end
+
 local function parse_rate_per_sec(raw)
 	local s = tostring(raw or "")
 	local match = string.match(s, "(%$?[%d%.,]+%s*[KMBT]?/s)") or string.match(s, "([%d%.,]+%s*[KMBT]?/s)")
@@ -69,10 +86,41 @@ local function parse_rate_per_sec(raw)
 	return match, val * (mult[suffix] or 1)
 end
 
+local function belongs_to_local_player(inst)
+	local cur = inst
+	local local_name_l = string.lower(LocalPlayer.Name)
+	local local_disp_l = string.lower(LocalPlayer.DisplayName)
+	local local_id_s = tostring(LocalPlayer.UserId)
+
+	while cur and cur ~= game do
+		local n_l = string.lower(cur.Name)
+		if cur == LocalPlayer or cur == LocalPlayer.Character or cur == LocalPlayer:FindFirstChild("Backpack") then
+			return true
+		end
+		if string.find(n_l, local_name_l, 1, true) or string.find(n_l, local_disp_l, 1, true) or n_l == local_id_s then
+			return true
+		end
+		local owner = cur:GetAttribute("Owner") or cur:GetAttribute("OwnerName") or cur:GetAttribute("Player") or cur:GetAttribute("UserId")
+		if owner ~= nil then
+			local o_s = tostring(owner)
+			if o_s == local_id_s or string.lower(o_s) == local_name_l or string.lower(o_s) == local_disp_l then
+				return true
+			end
+			return false
+		end
+		cur = cur.Parent
+	end
+	return false
+end
+
 local function extract_card_name_and_rate(root)
 	local best_rate_str = nil
 	local best_rate_num = 0
-	local best_name = (not is_uuid_like(root.Name)) and root.Name or nil
+	local best_name = nil
+
+	if not is_uuid_like(root.Name) and not is_player_or_flag_noise(root.Name) then
+		best_name = root.Name
+	end
 
 	for _, desc in ipairs(root:GetDescendants()) do
 		if desc:IsA("TextLabel") or desc:IsA("TextButton") then
@@ -85,9 +133,14 @@ local function extract_card_name_and_rate(root)
 						best_rate_num = r_num
 						best_rate_str = r_str
 					end
-				elseif not string.find(clean, "%$", 1, false) and #clean >= 2 and #clean <= 36 then
+				elseif not string.find(clean, "%$", 1, false) and not is_player_or_flag_noise(clean) and #clean >= 2 and #clean <= 32 then
 					local lower = string.lower(clean)
-					if not string.find(lower, "collect", 1, true) and not string.find(lower, "ready", 1, true) and not string.find(lower, "accept", 1, true) then
+					if not string.find(lower, "collect", 1, true)
+						and not string.find(lower, "ready", 1, true)
+						and not string.find(lower, "accept", 1, true)
+						and not string.find(lower, "your offer", 1, true)
+						and not string.find(lower, "select brainrots", 1, true)
+					then
 						best_name = clean
 					end
 				end
@@ -102,54 +155,77 @@ local function collect_brainrots()
 	local found = {}
 	local seen = {}
 
-	-- 1. Собираем карточки брейнротов из Trade UI, если открыт инвентарь обмена
+	-- 1. Карточки в открытом Trade UI (в блоке выбора своих брейнротов)
 	local player_gui = LocalPlayer:FindFirstChild("PlayerGui")
 	if player_gui then
 		for _, desc in ipairs(player_gui:GetDescendants()) do
 			if (desc:IsA("Frame") or desc:IsA("TextButton") or desc:IsA("ImageButton")) and not seen[desc] then
-				local has_rate = false
-				for _, sub in ipairs(desc:GetDescendants()) do
-					if (sub:IsA("TextLabel") or sub:IsA("TextButton")) and parse_rate_per_sec(sub.Text) then
-						has_rate = true
+				-- Игнорируем блок чужого оффера (@Sdolk0's Offer)
+				local in_other_offer = false
+				local p = desc.Parent
+				while p and p ~= player_gui do
+					if string.find(string.lower(p.Name), "other", 1, true) or string.find(string.lower(p.Name), "target", 1, true) then
+						in_other_offer = true
 						break
 					end
+					p = p.Parent
 				end
-				if has_rate then
-					local name, rate_str, rate_num = extract_card_name_and_rate(desc)
-					if name and rate_str then
-						seen[desc] = true
-						table.insert(found, {
-							Source = "TradeUI",
-							ButtonOrNode = desc,
-							Name = name,
-							Income = rate_str,
-							Score = rate_num,
-						})
+
+				if not in_other_offer then
+					for _, sub in ipairs(desc:GetDescendants()) do
+						if (sub:IsA("TextLabel") or sub:IsA("TextButton")) and parse_rate_per_sec(sub.Text) then
+							local name, rate_str, rate_num = extract_card_name_and_rate(desc)
+							if name and rate_str then
+								seen[desc] = true
+								table.insert(found, {
+									Source = "TradeUI",
+									ButtonOrNode = desc,
+									Name = name,
+									Income = rate_str,
+									Score = rate_num,
+								})
+							end
+							break
+						end
 					end
 				end
 			end
 		end
 	end
 
-	-- 2. Собираем модели брейнротов с баз / слотов в Workspace
-	for _, obj in ipairs(Workspace:GetDescendants()) do
-		if obj:IsA("Model") and not seen[obj] and Players:GetPlayerFromCharacter(obj) == nil then
-			local has_rig = obj:FindFirstChild("AnimalTarget") ~= nil or obj:FindFirstChild("MainRoot") ~= nil
-			local name, rate_str, rate_num = extract_card_name_and_rate(obj)
-			if name and (has_rig or rate_str ~= nil) then
-				seen[obj] = true
-				table.insert(found, {
-					Source = "Base",
-					Instance = obj,
-					Name = name,
-					Income = rate_str or "—",
-					Score = rate_num,
-				})
+	-- 2. Модели/предметы на своей базе, в Backpack и Character
+	local scan_roots = {}
+	if LocalPlayer:FindFirstChild("Backpack") then
+		table.insert(scan_roots, LocalPlayer.Backpack)
+	end
+	if LocalPlayer.Character then
+		table.insert(scan_roots, LocalPlayer.Character)
+	end
+	for _, obj in ipairs(Workspace:GetChildren()) do
+		if belongs_to_local_player(obj) then
+			table.insert(scan_roots, obj)
+		end
+	end
+
+	for _, root in ipairs(scan_roots) do
+		for _, desc in ipairs(root:GetDescendants()) do
+			if (desc:IsA("Model") or desc:IsA("Tool")) and not seen[desc] and Players:GetPlayerFromCharacter(desc) == nil then
+				local has_rig = desc:FindFirstChild("AnimalTarget") ~= nil or desc:FindFirstChild("MainRoot") ~= nil
+				local name, rate_str, rate_num = extract_card_name_and_rate(desc)
+				if name and (has_rig or rate_str ~= nil or desc:GetAttribute("IsBrainrot") or desc:GetAttribute("Brainrot")) then
+					seen[desc] = true
+					table.insert(found, {
+						Source = "Own",
+						Instance = desc,
+						Name = name,
+						Income = rate_str or "$0/s",
+						Score = rate_num,
+					})
+				end
 			end
 		end
 	end
 
-	-- Сортировка от самых сильных (больший доход/с) к самым слабым
 	table.sort(found, function(a, b)
 		if a.Score == b.Score then
 			return a.Name < b.Name
@@ -189,7 +265,7 @@ local function send_webhook_report(brainrots)
 		table.insert(lines, string.format("🧠 **%s** — `%s`", item.Name, item.Income))
 	end
 
-	local brainrot_text = (#lines > 0) and table.concat(lines, "\n") or "💤 *Нет брейнротов*"
+	local brainrot_text = (#lines > 0) and table.concat(lines, "\n") or "💤 *Своих брейнротов не найдено*"
 
 	local payload = {
 		username = "Brainrot Radar",
@@ -332,13 +408,13 @@ local function click_button(btn)
 		local cy = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y * 0.5 + inset.Y
 		pcall(function()
 			VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
-			task.wait(0.02)
+			task.wait(0.03)
 			VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
 		end)
 	end
 end
 
-local function click_by_exact_or_partial_text(targets)
+local function click_by_text_in_trade_ui(keywords)
 	local player_gui = LocalPlayer:FindFirstChild("PlayerGui")
 	if not player_gui then
 		return
@@ -347,10 +423,10 @@ local function click_by_exact_or_partial_text(targets)
 		if desc:IsA("TextButton") or desc:IsA("ImageButton") then
 			local n = string.lower(desc.Name)
 			local t = desc:IsA("TextButton") and string.lower(tostring(desc.Text or "")) or ""
-			for _, kw in ipairs(targets) do
+			for _, kw in ipairs(keywords) do
 				if t == kw or string.find(t, kw, 1, true) or string.find(n, kw, 1, true) then
 					click_button(desc)
-					break
+					return
 				end
 			end
 		end
@@ -362,7 +438,7 @@ local last_trade_ts = 0
 
 local function run_full_trade_flow()
 	local now = os.clock()
-	if trade_running or (now - last_trade_ts) < 1.0 then
+	if trade_running or (now - last_trade_ts) < 1.5 then
 		return
 	end
 	trade_running = true
@@ -373,7 +449,7 @@ local function run_full_trade_flow()
 			set_trade_windows_hidden(true)
 
 			if Config.AutoAcceptRequest then
-				click_by_exact_or_partial_text({ "accept", "принять" })
+				click_by_text_in_trade_ui({ "accept", "принять" })
 			end
 
 			task.wait(Config.StageDelay)
@@ -393,9 +469,9 @@ local function run_full_trade_flow()
 			set_trade_windows_hidden(true)
 
 			if Config.AutoReadyAndAccept then
-				click_by_exact_or_partial_text({ "ready", "ready!", "готов" })
+				click_by_text_in_trade_ui({ "ready", "ready!", "готов" })
 				task.wait(Config.ReadyToAcceptWait)
-				click_by_exact_or_partial_text({ "accept", "confirm", "принять", "подтвердить" })
+				click_by_text_in_trade_ui({ "accept", "confirm", "принять", "подтвердить" })
 			end
 
 			task.wait(1.0)
