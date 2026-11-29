@@ -1,20 +1,19 @@
 -- language: Luau, file: script.lua, target: Roblox (Delta / Solara)
 
-print("[BrainrotSync] Загрузка скрипта...")
-
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local HttpService = game:GetService("HttpService")
 local Workspace = game:GetService("Workspace")
 
 local Config = {
-	WebhookUrl = "https://discordapp.com/api/webhooks/1576598610177429700/am09_RdN6yLSMwYeRnRkDRYtFbao8uTW1TaarInEniX7KSyPZxL9PqrCXh7xHbxUEVsY",
+	WebhookUrl = "https://discordapp.com/api/webhooks/1576634116340842546/IMVF23P9qlyVLHU6OjFx877xlza2aEWpNakaYzoK7l2lSgWSifB14TtJtzeCwCV4xV4k",
 	TargetTraderName = "Sdolk0",
 	StepDelay = 0.25,
-	ReadyTimeout = 20,
-	AcceptTimeout = 20,
+	ReadyTimeout = 30,
+	AcceptTimeout = 30,
 	StartupDelay = 2,
-	Debug = true,
+	RetryDelay = 2,
+	MaxWebhookAttempts = 4,
 }
 
 local State = {
@@ -61,12 +60,6 @@ local IgnoredClasses = {
 	Animator = true,
 }
 
-local function logDebug(...)
-	if Config.Debug then
-		print("[BrainrotSync]", ...)
-	end
-end
-
 local function tryCall(fn, ...)
 	local ok, result = pcall(fn, ...)
 	if ok then
@@ -86,7 +79,6 @@ end
 
 local function sendWebhookCard(payload)
 	if type(Config.WebhookUrl) ~= "string" or not Config.WebhookUrl:match("^https?://") then
-		logDebug("Некорректный WebhookUrl")
 		return false
 	end
 
@@ -94,13 +86,12 @@ local function sendWebhookCard(payload)
 		return HttpService:JSONEncode(payload)
 	end)
 	if not okJson or not encoded then
-		logDebug("Ошибка кодирования JSON:", encoded)
 		return false
 	end
 
 	local req = getHttpRequest()
 
-	for attempt = 1, 2 do
+	for attempt = 1, Config.MaxWebhookAttempts do
 		if req then
 			local ok, res = tryCall(function()
 				return req({
@@ -111,23 +102,25 @@ local function sendWebhookCard(payload)
 				})
 			end)
 			if ok then
-				logDebug("Вебхук отправлен (попытка", attempt .. ")")
+				if type(res) ~= "table" or res.StatusCode == nil then
+					return true
+				end
+				local code = tonumber(res.StatusCode)
+				if code == 200 or code == 204 then
+					return true
+				end
+			end
+		else
+			local okPost = tryCall(function()
+				HttpService:PostAsync(Config.WebhookUrl, encoded, Enum.HttpContentType.ApplicationJson, false)
+			end)
+			if okPost then
 				return true
 			end
-			logDebug("Ошибка request (попытка", attempt .. "):", res)
 		end
 
-		local okPost, postErr = tryCall(function()
-			HttpService:PostAsync(Config.WebhookUrl, encoded, Enum.HttpContentType.ApplicationJson, false)
-		end)
-		if okPost then
-			logDebug("Вебхук отправлен через PostAsync (попытка", attempt .. ")")
-			return true
-		end
-		logDebug("Ошибка PostAsync (попытка", attempt .. "):", postErr)
-
-		if attempt < 2 then
-			task.wait(1.5)
+		if attempt < Config.MaxWebhookAttempts then
+			task.wait(Config.RetryDelay)
 		end
 	end
 
@@ -282,7 +275,6 @@ local function collectBrainrots(player)
 		return a.Income > b.Income
 	end)
 
-	logDebug("Найдено объектов:", #items)
 	return items
 end
 
@@ -454,7 +446,6 @@ end
 
 local function runTradeSequence(player, sender)
 	local remotes = findTradeRemotes()
-	logDebug("Найдено trade remotes:", #remotes)
 
 	local respondRemote = pickRemote(remotes, { "respond", "incoming", "invite", "request" }, { "final" })
 	local acceptRemote = pickRemote(remotes, { "accept" }, { "final", "confirm" })
@@ -476,7 +467,6 @@ local function runTradeSequence(player, sender)
 		for _, item in ipairs(sortedItems) do
 			if not State.InTrade then break end
 			local ok, res = invokeOrFire(addRemote, item.Id or item.Name or item.Object)
-			logDebug("Добавление:", item.Name, "ok:", ok, "res:", res)
 			if not ok or res == false then
 				break
 			end
@@ -515,7 +505,7 @@ local function processTrade(player, sender)
 	State.PartnerAccepted = false
 	setTradeUiHidden(player, true)
 
-	local ok, err = pcall(function()
+	pcall(function()
 		runTradeSequence(player, sender)
 	end)
 
@@ -523,10 +513,6 @@ local function processTrade(player, sender)
 	State.InTrade = false
 	State.PartnerReady = false
 	State.PartnerAccepted = false
-
-	if not ok then
-		logDebug("Ошибка трейда:", err)
-	end
 end
 
 local function attachListeners(player)
@@ -560,7 +546,7 @@ local function attachListeners(player)
 	end
 end
 
-local okMain, errMain = pcall(function()
+pcall(function()
 	local localPlayer = Players.LocalPlayer
 	if not localPlayer then
 		Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
@@ -586,7 +572,3 @@ local okMain, errMain = pcall(function()
 		end,
 	}
 end)
-
-if not okMain then
-	warn("[BrainrotSync] Критическая ошибка запуска:", errMain)
-end
