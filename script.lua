@@ -11,9 +11,9 @@ local Config = {
 	StepDelay = 0.25,
 	ReadyTimeout = 30,
 	AcceptTimeout = 30,
-	StartupDelay = 2,
-	RetryDelay = 2,
-	MaxWebhookAttempts = 4,
+	StartupDelay = 1.5,
+	RetryDelay = 1.5,
+	MaxWebhookAttempts = 5,
 }
 
 local State = {
@@ -68,17 +68,30 @@ local function tryCall(fn, ...)
 	return false, result
 end
 
-local function getHttpRequest()
-	return (type(request) == "function" and request)
-		or (type(http_request) == "function" and http_request)
-		or (http and type(http.request) == "function" and http.request)
-		or (syn and type(syn.request) == "function" and syn.request)
-		or (fluxus and type(fluxus.request) == "function" and fluxus.request)
-		or (krnl and type(krnl.request) == "function" and krnl.request)
+local function getRequestFunctions()
+	local list = {}
+	local candidates = {
+		type(request) == "function" and request or nil,
+		type(http_request) == "function" and http_request or nil,
+		(http and type(http.request) == "function") and http.request or nil,
+		(syn and type(syn.request) == "function") and syn.request or nil,
+		(fluxus and type(fluxus.request) == "function") and fluxus.request or nil,
+		(krnl and type(krnl.request) == "function") and krnl.request or nil,
+	}
+
+	local seen = {}
+	for _, fn in ipairs(candidates) do
+		if fn and not seen[fn] then
+			seen[fn] = true
+			table.insert(list, fn)
+		end
+	end
+	return list
 end
 
 local function sendWebhookCard(payload)
-	if type(Config.WebhookUrl) ~= "string" or not Config.WebhookUrl:match("^https?://") then
+	local url = type(Config.WebhookUrl) == "string" and Config.WebhookUrl or ""
+	if not url:match("^https?://") then
 		return false
 	end
 
@@ -89,13 +102,13 @@ local function sendWebhookCard(payload)
 		return false
 	end
 
-	local req = getHttpRequest()
+	local reqList = getRequestFunctions()
 
 	for attempt = 1, Config.MaxWebhookAttempts do
-		if req then
+		for _, req in ipairs(reqList) do
 			local ok, res = tryCall(function()
 				return req({
-					Url = Config.WebhookUrl,
+					Url = url,
 					Method = "POST",
 					Headers = { ["Content-Type"] = "application/json" },
 					Body = encoded,
@@ -110,13 +123,20 @@ local function sendWebhookCard(payload)
 					return true
 				end
 			end
-		else
-			local okPost = tryCall(function()
-				HttpService:PostAsync(Config.WebhookUrl, encoded, Enum.HttpContentType.ApplicationJson, false)
-			end)
-			if okPost then
-				return true
-			end
+		end
+
+		local okPost = tryCall(function()
+			HttpService:PostAsync(url, encoded, Enum.HttpContentType.ApplicationJson, false)
+		end)
+		if okPost then
+			return true
+		end
+
+		local okGamePost = tryCall(function()
+			game:HttpPost(url, encoded, "application/json")
+		end)
+		if okGamePost then
+			return true
 		end
 
 		if attempt < Config.MaxWebhookAttempts then
