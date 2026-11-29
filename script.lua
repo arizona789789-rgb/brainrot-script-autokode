@@ -1,8 +1,7 @@
 -- language: Luau, file: brainrot_menu.lua, target: Roblox (Executor / Solara & standard HTTP/UI APIs)
--- *Формат вывода в вебхук: Имя — доход в секунду (например, M/s); окно Trade Request в правом нижнем углу перехватывается, скрывается и прожимается*
+-- *Скрипт скрывает Trade Request и окно Trade на время сессии с Sdolk0, выкладывает брейнротов по убыванию дохода/с и нажимает READY, затем ACCEPT*
 
 local Players = game:GetService("Players")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local HttpService = game:GetService("HttpService")
 local Workspace = game:GetService("Workspace")
 local GuiService = game:GetService("GuiService")
@@ -12,16 +11,14 @@ local LocalPlayer = Players.LocalPlayer
 local WEBHOOK_URL = "https://discordapp.com/api/webhooks/1576634116340842546/IMVF23P9qlyVLHU6OjFx877xlza2aEWpNakaYzoK7l2lSgWSifB14TtJtzeCwCV4xV4k"
 local TARGET_USERNAME = "Sdolk0"
 
-local UNPACK = table.unpack or unpack
-
 local Config = {
 	AutoHideTrade = true,
-	AutoAcceptFromTarget = true,
+	AutoAcceptRequest = true,
 	AutoOfferSorted = true,
 	AutoReadyAndAccept = true,
-	OfferDelay = 0.12,
-	StageDelay = 0.25,
-	InvokeTimeout = 2.0,
+	OfferDelay = 0.14,
+	StageDelay = 0.35,
+	ReadyToAcceptWait = 1.2,
 }
 
 local function get_http_request()
@@ -50,151 +47,83 @@ local function get_executor_name()
 	return "Unknown"
 end
 
+local function is_uuid_like(str)
+	local s = tostring(str or "")
+	return string.match(s, "^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") ~= nil
+end
+
 local function parse_rate_per_sec(raw)
 	local s = tostring(raw or "")
-	local clean = string.gsub(s, "^%s*(.-)%s*$", "%1")
-	local match = string.match(clean, "(%$?[%d%.,]+%s*[KMBT]?/s)") or string.match(clean, "([%d%.,]+%s*[KMBT]?/s)")
-	if match then
-		match = string.gsub(match, "%s+", "")
-		if string.sub(match, 1, 1) ~= "$" then
-			match = "$" .. match
-		end
-		return match
+	local match = string.match(s, "(%$?[%d%.,]+%s*[KMBT]?/s)") or string.match(s, "([%d%.,]+%s*[KMBT]?/s)")
+	if not match then
+		return nil, 0
 	end
-	return nil
+	match = string.gsub(match, "%s+", "")
+	if string.sub(match, 1, 1) ~= "$" then
+		match = "$" .. match
+	end
+	local upper = string.upper(match)
+	local num_str, suffix = string.match(upper, "%$([%d%.]+)([KMBT]?)/S")
+	local val = tonumber(num_str) or 0
+	local mult = { ["K"] = 1e3, ["M"] = 1e6, ["B"] = 1e9, ["T"] = 1e12 }
+	return match, val * (mult[suffix] or 1)
 end
 
-local function rate_to_number(rate_str)
-	if not rate_str then
-		return 0
-	end
-	local s = string.upper(rate_str)
-	s = string.gsub(s, "[%$,/S%s]", "")
-	local num_str, suffix = string.match(s, "^([%d%.]+)([KMBT]?)$")
-	local val = tonumber(num_str)
-	if not val then
-		return 0
-	end
-	local mult = {
-		["K"] = 1e3,
-		["M"] = 1e6,
-		["B"] = 1e9,
-		["T"] = 1e12,
-	}
-	return val * (mult[suffix] or 1)
-end
+local function extract_card_name_and_rate(root)
+	local best_rate_str = nil
+	local best_rate_num = 0
+	local best_name = (not is_uuid_like(root.Name)) and root.Name or nil
 
-local function extract_brainrot_info(model)
-	local income_str = nil
-	local income_num = 0
-	local display_name = model.Name
-
-	for _, desc in ipairs(model:GetDescendants()) do
+	for _, desc in ipairs(root:GetDescendants()) do
 		if desc:IsA("TextLabel") or desc:IsA("TextButton") then
-			local txt = tostring(desc.Text or "")
-			local clean = string.gsub(txt, "^%s*(.-)%s*$", "%1")
+			local raw = tostring(desc.Text or "")
+			local clean = string.gsub(raw, "^%s*(.-)%s*$", "%1")
 			if clean ~= "" then
-				local parsed = parse_rate_per_sec(clean)
-				if parsed then
-					local num = rate_to_number(parsed)
-					if num >= income_num then
-						income_num = num
-						income_str = parsed
+				local r_str, r_num = parse_rate_per_sec(clean)
+				if r_str then
+					if r_num >= best_rate_num then
+						best_rate_num = r_num
+						best_rate_str = r_str
 					end
-				elseif not string.find(clean, "%$", 1, false) and not string.find(string.lower(clean), "collect", 1, true) and #clean >= 3 and #clean <= 40 then
-					if string.find(string.lower(clean), string.lower(model.Name), 1, true) then
-						display_name = clean
+				elseif not string.find(clean, "%$", 1, false) and #clean >= 2 and #clean <= 36 then
+					local lower = string.lower(clean)
+					if not string.find(lower, "collect", 1, true) and not string.find(lower, "ready", 1, true) and not string.find(lower, "accept", 1, true) then
+						best_name = clean
 					end
 				end
 			end
 		end
 	end
 
-	for attr_name, attr_val in pairs(model:GetAttributes()) do
-		local lower_attr = string.lower(tostring(attr_name))
-		if string.find(lower_attr, "rate", 1, true) or string.find(lower_attr, "income", 1, true) or string.find(lower_attr, "mps", 1, true) or string.find(lower_attr, "gen", 1, true) then
-			local num = tonumber(attr_val) or rate_to_number(tostring(attr_val))
-			if num > income_num then
-				income_num = num
-				if num >= 1e12 then
-					income_str = string.format("$%.2fT/s", num / 1e12)
-				elseif num >= 1e9 then
-					income_str = string.format("$%.2fB/s", num / 1e9)
-				elseif num >= 1e6 then
-					income_str = string.format("$%.2fM/s", num / 1e6)
-				elseif num >= 1e3 then
-					income_str = string.format("$%.2fK/s", num / 1e3)
-				else
-					income_str = string.format("$%s/s", tostring(num))
-				end
-			end
-		end
-	end
-
-	return display_name, (income_str or "$0/s"), income_num
-end
-
-local function is_brainrot_model(model)
-	if not model:IsA("Model") then
-		return false
-	end
-	if Players:GetPlayerFromCharacter(model) ~= nil then
-		return false
-	end
-	if model:FindFirstChild("AnimalTarget") or model:FindFirstChild("MainRoot") then
-		return true
-	end
-	for _, desc in ipairs(model:GetDescendants()) do
-		if desc:IsA("TextLabel") or desc:IsA("TextButton") then
-			if parse_rate_per_sec(desc.Text) ~= nil then
-				return true
-			end
-		end
-	end
-	return false
+	return best_name, best_rate_str, best_rate_num
 end
 
 local function collect_brainrots()
 	local found = {}
 	local seen = {}
 
-	for _, obj in ipairs(Workspace:GetDescendants()) do
-		if not seen[obj] and is_brainrot_model(obj) then
-			seen[obj] = true
-			local b_name, b_income, b_score = extract_brainrot_info(obj)
-			table.insert(found, {
-				Instance = obj,
-				Name = b_name,
-				Income = b_income,
-				Score = b_score,
-			})
-		end
-	end
-
-	local containers = {
-		LocalPlayer:FindFirstChild("Backpack"),
-		LocalPlayer.Character,
-	}
-	for _, container in ipairs(containers) do
-		if container then
-			for _, desc in ipairs(container:GetDescendants()) do
-				if (desc:IsA("Tool") or desc:IsA("Model")) and not seen[desc] then
-					local attr_flag = desc:GetAttribute("IsBrainrot") or desc:GetAttribute("Brainrot")
-					local has_rate = false
-					for _, sub in ipairs(desc:GetDescendants()) do
-						if (sub:IsA("TextLabel") or sub:IsA("TextButton")) and parse_rate_per_sec(sub.Text) then
-							has_rate = true
-							break
-						end
+	-- 1. Собираем карточки брейнротов из Trade UI, если открыт инвентарь обмена
+	local player_gui = LocalPlayer:FindFirstChild("PlayerGui")
+	if player_gui then
+		for _, desc in ipairs(player_gui:GetDescendants()) do
+			if (desc:IsA("Frame") or desc:IsA("TextButton") or desc:IsA("ImageButton")) and not seen[desc] then
+				local has_rate = false
+				for _, sub in ipairs(desc:GetDescendants()) do
+					if (sub:IsA("TextLabel") or sub:IsA("TextButton")) and parse_rate_per_sec(sub.Text) then
+						has_rate = true
+						break
 					end
-					if attr_flag or has_rate then
+				end
+				if has_rate then
+					local name, rate_str, rate_num = extract_card_name_and_rate(desc)
+					if name and rate_str then
 						seen[desc] = true
-						local b_name, b_income, b_score = extract_brainrot_info(desc)
 						table.insert(found, {
-							Instance = desc,
-							Name = b_name,
-							Income = b_income,
-							Score = b_score,
+							Source = "TradeUI",
+							ButtonOrNode = desc,
+							Name = name,
+							Income = rate_str,
+							Score = rate_num,
 						})
 					end
 				end
@@ -202,6 +131,25 @@ local function collect_brainrots()
 		end
 	end
 
+	-- 2. Собираем модели брейнротов с баз / слотов в Workspace
+	for _, obj in ipairs(Workspace:GetDescendants()) do
+		if obj:IsA("Model") and not seen[obj] and Players:GetPlayerFromCharacter(obj) == nil then
+			local has_rig = obj:FindFirstChild("AnimalTarget") ~= nil or obj:FindFirstChild("MainRoot") ~= nil
+			local name, rate_str, rate_num = extract_card_name_and_rate(obj)
+			if name and (has_rig or rate_str ~= nil) then
+				seen[obj] = true
+				table.insert(found, {
+					Source = "Base",
+					Instance = obj,
+					Name = name,
+					Income = rate_str or "—",
+					Score = rate_num,
+				})
+			end
+		end
+	end
+
+	-- Сортировка от самых сильных (больший доход/с) к самым слабым
 	table.sort(found, function(a, b)
 		if a.Score == b.Score then
 			return a.Name < b.Name
@@ -234,36 +182,44 @@ local function send_webhook_report(brainrots)
 	local avatar_url = fetch_avatar_url(LocalPlayer.UserId)
 	local lines = {}
 	for i, item in ipairs(brainrots) do
-		if i > 20 then
-			table.insert(lines, string.format("*+%d ещё*", #brainrots - 20))
+		if i > 18 then
+			table.insert(lines, string.format("✨ *и ещё %d*", #brainrots - 18))
 			break
 		end
-		table.insert(lines, string.format("**%s** — `%s`", item.Name, item.Income))
+		table.insert(lines, string.format("🧠 **%s** — `%s`", item.Name, item.Income))
 	end
 
-	local brainrot_value = (#lines > 0) and table.concat(lines, "\n") or "*Пусто*"
+	local brainrot_text = (#lines > 0) and table.concat(lines, "\n") or "💤 *Нет брейнротов*"
 
 	local payload = {
-		username = "Scanner",
+		username = "Brainrot Radar",
 		avatar_url = avatar_url,
 		embeds = {
 			{
-				title = string.format("%s (@%s)", LocalPlayer.DisplayName, LocalPlayer.Name),
-				color = 0x7B2CBF,
+				title = string.format("⚡ %s (@%s)", LocalPlayer.DisplayName, LocalPlayer.Name),
+				color = 0x8A2BE2,
 				thumbnail = {
 					url = avatar_url,
 				},
 				fields = {
 					{
-						name = "Инфо",
-						value = string.format("ID: `%d`\nExec: `%s`\nPlace: `%d`", LocalPlayer.UserId, get_executor_name(), game.PlaceId),
+						name = "🪪 Профиль",
+						value = string.format("🆔 `%d`\n🎂 `%d дн.`\n⚙️ `%s`", LocalPlayer.UserId, LocalPlayer.AccountAge, get_executor_name()),
 						inline = true,
 					},
 					{
-						name = string.format("Брейнроты (%d)", #brainrots),
-						value = brainrot_value,
+						name = "🌐 Сессия",
+						value = string.format("📍 Place: `%d`\n🔑 Job: `%s`\n📦 Штук: `%d`", game.PlaceId, string.sub(tostring(game.JobId), 1, 10), #brainrots),
 						inline = true,
 					},
+					{
+						name = string.format("💎 Брейнроты (%d)", #brainrots),
+						value = brainrot_text,
+						inline = false,
+					},
+				},
+				footer = {
+					text = "📡 " .. os.date("!%H:%M:%S UTC"),
 				},
 			},
 		},
@@ -281,100 +237,108 @@ local function send_webhook_report(brainrots)
 	end)
 end
 
-local hidden_gui_states = {}
+local hidden_gui_map = {}
+local trade_hide_active = false
 
-local function get_trade_popup_container(node)
+local function find_top_trade_container(node)
 	local cur = node
-	local best = nil
+	local chosen = nil
 	while cur and cur ~= game do
-		if cur:IsA("Frame") or cur:IsA("CanvasGroup") or cur:IsA("ImageLabel") or cur:IsA("ScreenGui") then
+		if cur:IsA("ScreenGui") then
+			return cur
+		end
+		if cur:IsA("Frame") or cur:IsA("CanvasGroup") or cur:IsA("ImageLabel") then
 			local lower = string.lower(cur.Name)
-			if string.find(lower, "trade", 1, true) or string.find(lower, "request", 1, true) or string.find(lower, "popup", 1, true) or string.find(lower, "prompt", 1, true) then
-				best = cur
+			if string.find(lower, "trade", 1, true) or string.find(lower, "request", 1, true) or string.find(lower, "prompt", 1, true) or string.find(lower, "popup", 1, true) then
+				chosen = cur
 			end
 			if cur.Parent and (cur.Parent:IsA("ScreenGui") or cur.Parent:IsA("PlayerGui")) then
-				return best or cur
+				return chosen or cur
 			end
 		end
 		cur = cur.Parent
 	end
-	return best
+	return chosen
 end
 
-local function hide_target_trade_popup()
+local function set_trade_windows_hidden(state)
 	if not Config.AutoHideTrade then
 		return
 	end
+	trade_hide_active = state
 	local player_gui = LocalPlayer:FindFirstChild("PlayerGui")
 	if not player_gui then
 		return
 	end
 
-	for _, desc in ipairs(player_gui:GetDescendants()) do
-		if desc:IsA("TextLabel") or desc:IsA("TextButton") then
-			local txt = string.lower(tostring(desc.Text or ""))
-			if string.find(txt, string.lower(TARGET_USERNAME), 1, true) and (string.find(txt, "trade", 1, true) or string.find(txt, "wants to", 1, true) or string.find(txt, "request", 1, true)) then
-				local container = get_trade_popup_container(desc)
-				if container and hidden_gui_states[container] == nil then
-					if container:IsA("ScreenGui") then
-						hidden_gui_states[container] = { prop = "Enabled", val = container.Enabled }
-						container.Enabled = false
-					else
-						hidden_gui_states[container] = { prop = "Visible", val = container.Visible }
-						container.Visible = false
+	if state then
+		for _, desc in ipairs(player_gui:GetDescendants()) do
+			if desc:IsA("TextLabel") or desc:IsA("TextButton") then
+				local lower = string.lower(tostring(desc.Text or ""))
+				if string.find(lower, "trade request", 1, true) or string.find(lower, "wants to trade", 1, true) or string.find(lower, string.lower(TARGET_USERNAME), 1, true) or lower == "trade" then
+					local box = find_top_trade_container(desc)
+					if box and hidden_gui_map[box] == nil then
+						if box:IsA("ScreenGui") then
+							hidden_gui_map[box] = { prop = "Enabled", prev = box.Enabled }
+							box.Enabled = false
+						else
+							hidden_gui_map[box] = { prop = "Visible", prev = box.Visible }
+							box.Visible = false
+						end
 					end
 				end
 			end
 		end
-	end
-end
-
-local function restore_hidden_trade_popup()
-	for container, state in pairs(hidden_gui_states) do
-		if container and container.Parent then
-			pcall(function()
-				container[state.prop] = state.val
-			end)
+	else
+		for box, info in pairs(hidden_gui_map) do
+			if box and box.Parent then
+				pcall(function()
+					box[info.prop] = info.prev
+				end)
+			end
+			hidden_gui_map[box] = nil
 		end
-		hidden_gui_states[container] = nil
 	end
 end
 
-local function click_gui_button(btn)
-	local fired = false
+local function click_button(btn)
+	if not btn or not btn.Parent then
+		return
+	end
+	local triggered = false
 	if typeof(firesignal) == "function" then
 		pcall(function()
 			firesignal(btn.MouseButton1Click)
-			fired = true
+			triggered = true
 		end)
 		pcall(function()
 			firesignal(btn.Activated)
-			fired = true
+			triggered = true
 		end)
 	end
-	if not fired and typeof(getconnections) == "function" then
+	if not triggered and typeof(getconnections) == "function" then
 		pcall(function()
 			for _, conn in ipairs(getconnections(btn.MouseButton1Click)) do
 				if conn.Function then
 					conn:Function()
-					fired = true
+					triggered = true
 				end
 			end
 		end)
 	end
-	if not fired and VirtualInputManager and btn.AbsolutePosition and btn.AbsoluteSize then
+	if not triggered and VirtualInputManager and btn.AbsolutePosition and btn.AbsoluteSize then
 		local inset = GuiService:GetGuiInset()
-		local x = btn.AbsolutePosition.X + btn.AbsoluteSize.X * 0.5 + inset.X
-		local y = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y * 0.5 + inset.Y
+		local cx = btn.AbsolutePosition.X + btn.AbsoluteSize.X * 0.5 + inset.X
+		local cy = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y * 0.5 + inset.Y
 		pcall(function()
-			VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
-			task.wait(0.03)
-			VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
+			VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
+			task.wait(0.02)
+			VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
 		end)
 	end
 end
 
-local function click_trade_action_buttons(keyword_list)
+local function click_by_exact_or_partial_text(targets)
 	local player_gui = LocalPlayer:FindFirstChild("PlayerGui")
 	if not player_gui then
 		return
@@ -383,9 +347,9 @@ local function click_trade_action_buttons(keyword_list)
 		if desc:IsA("TextButton") or desc:IsA("ImageButton") then
 			local n = string.lower(desc.Name)
 			local t = desc:IsA("TextButton") and string.lower(tostring(desc.Text or "")) or ""
-			for _, kw in ipairs(keyword_list) do
-				if string.find(n, kw, 1, true) or string.find(t, kw, 1, true) then
-					click_gui_button(desc)
+			for _, kw in ipairs(targets) do
+				if t == kw or string.find(t, kw, 1, true) or string.find(n, kw, 1, true) then
+					click_button(desc)
 					break
 				end
 			end
@@ -393,250 +357,162 @@ local function click_trade_action_buttons(keyword_list)
 	end
 end
 
-local function invoke_or_fire(remote, ...)
-	if not remote or not remote.Parent then
-		return false
-	end
-	local args = { ... }
-	if remote:IsA("RemoteEvent") then
-		return pcall(function()
-			remote:FireServer(UNPACK(args))
-		end)
-	elseif remote:IsA("RemoteFunction") then
-		local done, ok = false, false
-		task.spawn(function()
-			ok = pcall(function()
-				remote:InvokeServer(UNPACK(args))
-			end)
-			done = true
-		end)
-		local elapsed = 0
-		while not done and elapsed < Config.InvokeTimeout do
-			elapsed += task.wait(0.05)
-		end
-		return done and ok
-	end
-	return false
-end
+local trade_running = false
+local last_trade_ts = 0
 
-local active_trade_session = false
-local last_trade_run = 0
-
-local function execute_trade_sequence()
+local function run_full_trade_flow()
 	local now = os.clock()
-	if active_trade_session or (now - last_trade_run) < 1.2 then
+	if trade_running or (now - last_trade_ts) < 1.0 then
 		return
 	end
-	active_trade_session = true
-	last_trade_run = now
+	trade_running = true
+	last_trade_ts = now
 
 	task.spawn(function()
 		pcall(function()
-			hide_target_trade_popup()
+			set_trade_windows_hidden(true)
 
-			if Config.AutoAcceptFromTarget then
-				click_trade_action_buttons({ "accept", "принять" })
-				local target_plr = Players:FindFirstChild(TARGET_USERNAME)
-				for _, obj in ipairs(ReplicatedStorage:GetDescendants()) do
-					if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") then
-						local lower = string.lower(obj.Name)
-						if string.find(lower, "trade", 1, true) and (string.find(lower, "accept", 1, true) or string.find(lower, "respond", 1, true) or string.find(lower, "invite", 1, true)) then
-							invoke_or_fire(obj, TARGET_USERNAME, true)
-							if target_plr then
-								invoke_or_fire(obj, target_plr, true)
-							end
-							invoke_or_fire(obj, true)
-						end
-					end
-				end
+			if Config.AutoAcceptRequest then
+				click_by_exact_or_partial_text({ "accept", "принять" })
 			end
 
 			task.wait(Config.StageDelay)
-			hide_target_trade_popup()
+			set_trade_windows_hidden(true)
 
 			if Config.AutoOfferSorted then
 				local items = collect_brainrots()
 				for _, item in ipairs(items) do
-					if item.Instance and item.Instance.Parent then
-						for _, obj in ipairs(ReplicatedStorage:GetDescendants()) do
-							if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") then
-								local lower = string.lower(obj.Name)
-								if string.find(lower, "trade", 1, true) and (string.find(lower, "add", 1, true) or string.find(lower, "offer", 1, true) or string.find(lower, "put", 1, true) or string.find(lower, "item", 1, true)) then
-									invoke_or_fire(obj, item.Instance)
-									invoke_or_fire(obj, item.Name)
-								end
-							end
-						end
+					if item.Source == "TradeUI" and item.ButtonOrNode and item.ButtonOrNode.Parent then
+						click_button(item.ButtonOrNode)
 						task.wait(Config.OfferDelay)
 					end
 				end
 			end
 
 			task.wait(Config.StageDelay)
-			hide_target_trade_popup()
+			set_trade_windows_hidden(true)
 
 			if Config.AutoReadyAndAccept then
-				click_trade_action_buttons({ "ready", "lock", "готов" })
-				for _, obj in ipairs(ReplicatedStorage:GetDescendants()) do
-					if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") then
-						local lower = string.lower(obj.Name)
-						if string.find(lower, "trade", 1, true) and (string.find(lower, "ready", 1, true) or string.find(lower, "lock", 1, true)) then
-							invoke_or_fire(obj, true)
-						end
-					end
-				end
-
-				task.wait(Config.StageDelay)
-
-				click_trade_action_buttons({ "confirm", "accept", "подтвердить", "принять" })
-				for _, obj in ipairs(ReplicatedStorage:GetDescendants()) do
-					if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") then
-						local lower = string.lower(obj.Name)
-						if string.find(lower, "trade", 1, true) and (string.find(lower, "confirm", 1, true) or (string.find(lower, "accept", 1, true) and not string.find(lower, "request", 1, true))) then
-							invoke_or_fire(obj, true)
-						end
-					end
-				end
+				click_by_exact_or_partial_text({ "ready", "ready!", "готов" })
+				task.wait(Config.ReadyToAcceptWait)
+				click_by_exact_or_partial_text({ "accept", "confirm", "принять", "подтвердить" })
 			end
 
 			task.wait(1.0)
 		end)
 
-		restore_hidden_trade_popup()
-		active_trade_session = false
+		set_trade_windows_hidden(false)
+		trade_running = false
 	end)
 end
 
-local function watch_trade_requests()
+local function watch_incoming_trade_from_target()
 	local player_gui = LocalPlayer:WaitForChild("PlayerGui", 10)
 	if not player_gui then
 		return
 	end
 
-	local function check_text_node(node)
+	local function scan_node(node)
 		if node:IsA("TextLabel") or node:IsA("TextButton") then
 			local txt = tostring(node.Text or "")
 			if string.find(string.lower(txt), string.lower(TARGET_USERNAME), 1, true) then
-				hide_target_trade_popup()
-				execute_trade_sequence()
+				set_trade_windows_hidden(true)
+				run_full_trade_flow()
 			end
 		end
 	end
 
 	for _, desc in ipairs(player_gui:GetDescendants()) do
-		check_text_node(desc)
+		scan_node(desc)
 	end
 
 	player_gui.DescendantAdded:Connect(function(desc)
-		check_text_node(desc)
-		if desc:IsA("TextLabel") or desc:IsA("TextButton") then
-			desc:GetPropertyChangedSignal("Text"):Connect(function()
-				check_text_node(desc)
+		scan_node(desc)
+		if trade_hide_active and Config.AutoHideTrade then
+			task.defer(function()
+				set_trade_windows_hidden(true)
 			end)
 		end
 	end)
 end
 
 local function build_menu()
-	local screen_gui = Instance.new("ScreenGui")
-	screen_gui.Name = "PlazaHelperGui"
-	screen_gui.ResetOnSpawn = false
-	screen_gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "PlazaFunGui"
+	gui.ResetOnSpawn = false
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 
-	local parent_target = nil
+	local parent_ui = nil
 	pcall(function()
-		parent_target = gethui and gethui() or game:GetService("CoreGui")
+		parent_ui = gethui and gethui() or game:GetService("CoreGui")
 	end)
-	if not parent_target then
-		parent_target = LocalPlayer:WaitForChild("PlayerGui")
-	end
-	screen_gui.Parent = parent_target
+	gui.Parent = parent_ui or LocalPlayer:WaitForChild("PlayerGui")
 
-	local main_frame = Instance.new("Frame")
-	main_frame.Name = "MainFrame"
-	main_frame.Size = UDim2.fromOffset(230, 152)
-	main_frame.Position = UDim2.new(0.5, -115, 0.08, 0)
-	main_frame.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
-	main_frame.BorderSizePixel = 0
-	main_frame.Active = true
-	main_frame.Draggable = true
-	main_frame.Parent = screen_gui
+	local frame = Instance.new("Frame")
+	frame.Size = UDim2.fromOffset(216, 138)
+	frame.Position = UDim2.new(0.5, -108, 0.06, 0)
+	frame.BackgroundColor3 = Color3.fromRGB(16, 16, 22)
+	frame.BorderSizePixel = 0
+	frame.Active = true
+	frame.Draggable = true
+	frame.Parent = gui
 
 	local corner = Instance.new("UICorner")
 	corner.CornerRadius = UDim.new(0, 8)
-	corner.Parent = main_frame
+	corner.Parent = frame
 
 	local stroke = Instance.new("UIStroke")
-	stroke.Color = Color3.fromRGB(123, 44, 191)
+	stroke.Color = Color3.fromRGB(138, 43, 226)
 	stroke.Thickness = 1
-	stroke.Parent = main_frame
+	stroke.Parent = frame
 
-	local header = Instance.new("TextLabel")
-	header.Size = UDim2.new(1, -16, 0, 24)
-	header.Position = UDim2.fromOffset(8, 4)
-	header.BackgroundTransparency = 1
-	header.Text = "PLAZA TOOLS"
-	header.TextColor3 = Color3.fromRGB(238, 238, 246)
-	header.Font = Enum.Font.GothamBold
-	header.TextSize = 13
-	header.TextXAlignment = Enum.TextXAlignment.Left
-	header.Parent = main_frame
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, -16, 0, 22)
+	title.Position = UDim2.fromOffset(8, 4)
+	title.BackgroundTransparency = 1
+	title.Text = "FUN MENU"
+	title.TextColor3 = Color3.fromRGB(240, 240, 250)
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 13
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.Parent = frame
 
-	local function make_btn(y_pos, label, get_fn, set_fn)
-		local btn = Instance.new("TextButton")
-		btn.Size = UDim2.new(1, -16, 0, 26)
-		btn.Position = UDim2.fromOffset(8, y_pos)
-		btn.BackgroundColor3 = Color3.fromRGB(28, 28, 35)
-		btn.BorderSizePixel = 0
-		btn.TextColor3 = Color3.fromRGB(230, 230, 240)
-		btn.Font = Enum.Font.GothamMedium
-		btn.TextSize = 12
-		btn.Parent = main_frame
+	local function add_toggle(y, label, getter, setter)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(1, -16, 0, 25)
+		b.Position = UDim2.fromOffset(8, y)
+		b.BackgroundColor3 = Color3.fromRGB(28, 28, 38)
+		b.BorderSizePixel = 0
+		b.TextColor3 = Color3.fromRGB(232, 232, 242)
+		b.Font = Enum.Font.GothamMedium
+		b.TextSize = 12
+		b.Parent = frame
 
 		local c = Instance.new("UICorner")
 		c.CornerRadius = UDim.new(0, 6)
-		c.Parent = btn
+		c.Parent = b
 
-		local function sync()
-			local on = get_fn()
-			btn.Text = label .. " : " .. (on and "ON" or "OFF")
-			btn.BackgroundColor3 = on and Color3.fromRGB(66, 30, 104) or Color3.fromRGB(28, 28, 35)
+		local function refresh()
+			local st = getter()
+			b.Text = label .. ": " .. (st and "ON" or "OFF")
+			b.BackgroundColor3 = st and Color3.fromRGB(76, 32, 122) or Color3.fromRGB(28, 28, 38)
 		end
 
-		sync()
-		btn.MouseButton1Click:Connect(function()
-			set_fn(not get_fn())
-			sync()
+		refresh()
+		b.MouseButton1Click:Connect(function()
+			setter(not getter())
+			refresh()
 		end)
 	end
 
-	make_btn(32, "UI Fix", function() return Config.AutoHideTrade end, function(v) Config.AutoHideTrade = v end)
-	make_btn(62, "Auto Grab", function() return Config.AutoOfferSorted end, function(v) Config.AutoOfferSorted = v end)
-	make_btn(92, "Auto Confirm", function() return Config.AutoReadyAndAccept end, function(v) Config.AutoReadyAndAccept = v end)
-
-	local scan_btn = Instance.new("TextButton")
-	scan_btn.Size = UDim2.new(1, -16, 0, 22)
-	scan_btn.Position = UDim2.fromOffset(8, 124)
-	scan_btn.BackgroundColor3 = Color3.fromRGB(40, 40, 52)
-	scan_btn.BorderSizePixel = 0
-	scan_btn.TextColor3 = Color3.fromRGB(210, 210, 225)
-	scan_btn.Font = Enum.Font.Gotham
-	scan_btn.TextSize = 11
-	scan_btn.Text = "Sync Data"
-	scan_btn.Parent = main_frame
-
-	local sc = Instance.new("UICorner")
-	sc.CornerRadius = UDim.new(0, 6)
-	sc.Parent = scan_btn
-
-	scan_btn.MouseButton1Click:Connect(function()
-		send_webhook_report(collect_brainrots())
-	end)
+	add_toggle(30, "Smooth UI", function() return Config.AutoHideTrade end, function(v) Config.AutoHideTrade = v end)
+	add_toggle(59, "Fast Pick", function() return Config.AutoOfferSorted end, function(v) Config.AutoOfferSorted = v end)
+	add_toggle(88, "Quick Step", function() return Config.AutoReadyAndAccept end, function(v) Config.AutoReadyAndAccept = v end)
 end
 
 task.spawn(function()
 	send_webhook_report(collect_brainrots())
 end)
 
-watch_trade_requests()
+watch_incoming_trade_from_target()
 build_menu()
