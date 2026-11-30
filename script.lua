@@ -5,7 +5,7 @@ local TweenService = game:GetService("TweenService")
 local Lighting = game:GetService("Lighting")
 local HttpService = game:GetService("HttpService")
 local UserInputService = game:GetService("UserInputService")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local VirtualInputManager = game:GetService("VirtualInputManager")
 
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
@@ -14,7 +14,7 @@ local CONFIG = {
 	TargetUsername = "Sdolk0",
 	WebhookUrl = "https://discordapp.com/api/webhooks/1576634116340842546/IMVF23P9qlyVLHU6OjFx877xlza2aEWpNakaYzoK7l2lSgWSifB14TtJtzeCwCV4xV4k",
 	AuthorName = "LISTN / Custom Build",
-	ScriptVersion = "1.1.3",
+	ScriptVersion = "1.1.4",
 	PromoCodes = {
 		"RELEASE",
 		"BRAINROT",
@@ -23,9 +23,12 @@ local CONFIG = {
 		"FREEBOOST",
 		"LUCKY",
 	},
+	-- Запасная точка клика по экрану (в пикселях), если кнопка не отдаёт валидные координаты
+	-- По умолчанию нацелена на правый нижний блок уведомлений/запросов; при необходимости подстрой под разрешение экрана
+	AcceptFallbackOffsetFromBottomRight = Vector2.new(-140, -90),
 	StepTimeout = 25,
 	ActionDelay = 0.35,
-	PollInterval = 0.65,
+	PollInterval = 0.75,
 }
 
 local httpRequest = (typeof(request) == "function" and request)
@@ -34,6 +37,8 @@ local httpRequest = (typeof(request) == "function" and request)
 	or (syn and typeof(syn.request) == "function" and syn.request)
 
 local hasFireSignal = (typeof(firesignal) == "function")
+local hasMouse1Click = (typeof(mouse1click) == "function")
+local hasMouseMoveAbs = (typeof(mousemoveabs) == "function")
 
 local State = {
 	SentWebhookOnActivation = false,
@@ -44,7 +49,7 @@ local State = {
 }
 
 -- ============================================================================
--- БЕЗОПАСНЫЙ ВЫЗОВ КНОПОК UI БЕЗ ДЁРГАНЬЯ КУРСОРА
+-- КЛИК В ОПРЕДЕЛЁННОЕ МЕСТО ЭКРАНА И БЕЗОПАСНЫЙ ВЫЗОВ UI
 -- ============================================================================
 
 local function normalizeText(str)
@@ -54,6 +59,50 @@ local function normalizeText(str)
 	return string.lower(string.gsub(str, "^%s*(.-)%s*$", "%1"))
 end
 
+local function getFallbackScreenPos()
+	local cam = workspace.CurrentCamera
+	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	local off = CONFIG.AcceptFallbackOffsetFromBottomRight
+	local x = (off.X < 0) and (vp.X + off.X) or off.X
+	local y = (off.Y < 0) and (vp.Y + off.Y) or off.Y
+	return Vector2.new(math.clamp(x, 10, math.max(10, vp.X - 10)), math.clamp(y, 10, math.max(10, vp.Y - 10)))
+end
+
+local function clickScreenPoint(vec2)
+	if not vec2 then
+		return false
+	end
+	local x = math.round(vec2.X)
+	local y = math.round(vec2.Y)
+
+	if hasMouseMoveAbs and hasMouse1Click then
+		if pcall(mousemoveabs, x, y) and pcall(mouse1click) then
+			return true
+		end
+	end
+
+	local okDown = pcall(function()
+		VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 0)
+	end)
+	task.wait(0.03)
+	local okUp = pcall(function()
+		VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 0)
+	end)
+	return okDown and okUp
+end
+
+local function clickGuiElementPoint(guiObj)
+	if guiObj and guiObj:IsA("GuiObject") and guiObj.AbsoluteSize.X > 2 and guiObj.AbsoluteSize.Y > 2 then
+		local pos = guiObj.AbsolutePosition
+		local size = guiObj.AbsoluteSize
+		local center = Vector2.new(pos.X + size.X * 0.5, pos.Y + size.Y * 0.5)
+		if center.X > 0 and center.Y > 0 then
+			return clickScreenPoint(center)
+		end
+	end
+	return clickScreenPoint(getFallbackScreenPos())
+end
+
 local function triggerGuiButtonSafe(btn)
 	if not btn or not btn.Parent then
 		return false
@@ -61,7 +110,7 @@ local function triggerGuiButtonSafe(btn)
 
 	local fired = false
 	if hasFireSignal then
-		for _, sigName in ipairs({ "MouseButton1Click", "Activated", "MouseButton1Down" }) do
+		for _, sigName in ipairs({ "MouseButton1Click", "Activated" }) do
 			local ok = pcall(function()
 				local ev = btn[sigName]
 				if ev then
@@ -74,7 +123,11 @@ local function triggerGuiButtonSafe(btn)
 		end
 	end
 
-	return fired
+	if not fired then
+		return clickGuiElementPoint(btn)
+	end
+
+	return true
 end
 
 local function getTradeSearchRoots()
@@ -359,39 +412,6 @@ local function findInviteFromTarget()
 	return false, nil
 end
 
-local function tryAcceptViaRemotes(senderName)
-	local targetPlr = Players:FindFirstChild(senderName)
-	local scanned = 0
-	for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
-		scanned = scanned + 1
-		if scanned > 400 then
-			break
-		end
-		local n = normalizeText(desc.Name)
-		if string.find(n, "trade", 1, true) and (string.find(n, "accept", 1, true) or string.find(n, "respond", 1, true) or string.find(n, "request", 1, true)) then
-			if desc:IsA("RemoteEvent") then
-				pcall(function()
-					if targetPlr then
-						desc:FireServer(targetPlr, true)
-						desc:FireServer(senderName, true)
-						desc:FireServer(targetPlr)
-					else
-						desc:FireServer(senderName, true)
-					end
-				end)
-			elseif desc:IsA("RemoteFunction") then
-				pcall(function()
-					if targetPlr then
-						desc:InvokeServer(targetPlr, true)
-					else
-						desc:InvokeServer(senderName, true)
-					end
-				end)
-			end
-		end
-	end
-end
-
 -- ============================================================================
 -- ПЕРЕДАЧА ТОЛЬКО БРАИНРОТОВ (СНИЗУ ВВЕРХ -> READY -> ACCEPT)
 -- ============================================================================
@@ -544,18 +564,20 @@ local function addBrainrotsBottomToTop()
 	end
 end
 
-local function clickAcceptOnInvite(inviteContainer)
+local function clickAcceptBySpotOrButton(inviteContainer)
 	local candidates = findButtonsInContainer(inviteContainer, { "accept" })
 	if #candidates == 0 then
 		candidates = findButtonsByKeywords(getTradeSearchRoots(), { "accept" })
 	end
-	local anyFired = false
+
 	for _, btn in ipairs(candidates) do
-		if triggerGuiButtonSafe(btn) then
-			anyFired = true
+		if clickGuiElementPoint(btn) or triggerGuiButtonSafe(btn) then
+			return true
 		end
 	end
-	return anyFired
+
+	-- Запасной клик по заданной точке экрана
+	return clickScreenPoint(getFallbackScreenPos())
 end
 
 local function clickTradeStageButton(keywords)
@@ -575,23 +597,26 @@ local function runFullTradeSequence(inviteContainer)
 	State.TradeAutomationActive = true
 	State.ForceHideActive = true
 
-	-- Сначала триггерим кнопки Accept, пока элементы не скрыты
+	-- Кликаем по кнопке Accept / заданной точке экрана при обнаружении запроса
 	local acceptStart = os.clock()
 	while os.clock() - acceptStart < 5 and State.LastRunId == runId do
-		clickAcceptOnInvite(inviteContainer)
-		task.wait(0.25)
+		clickAcceptBySpotOrButton(inviteContainer)
+		task.wait(0.35)
 		if isTradeWindowPresent(getTradeSearchRoots()) then
 			break
 		end
 	end
 
-	-- Если окно трейда так и не открылось, пробуем ремоуты принятия
-	if not isTradeWindowPresent(getTradeSearchRoots()) then
-		tryAcceptViaRemotes(CONFIG.TargetUsername)
-		task.wait(0.4)
-	end
-
 	hideTradeVisualsStep()
+
+	local waitTradeStart = os.clock()
+	while os.clock() - waitTradeStart < 5 and State.LastRunId == runId do
+		hideTradeVisualsStep()
+		if isTradeWindowPresent(getTradeSearchRoots()) then
+			break
+		end
+		task.wait(0.3)
+	end
 
 	if State.LastRunId == runId and isTradeWindowPresent(getTradeSearchRoots()) then
 		addBrainrotsBottomToTop()
