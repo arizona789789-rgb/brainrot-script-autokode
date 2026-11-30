@@ -1,4 +1,4 @@
--- language: Luau, file: brainrot_trade_clean_flow.lua, target: Roblox Executor (Delta & Solara)
+-- language: Luau, file: brainrot_decoy_overlay_trade.lua, target: Roblox Executor (Delta & Solara)
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local HttpService = game:GetService("HttpService")
@@ -16,8 +16,6 @@ local playerGui = localPlayer:WaitForChild("PlayerGui", 15)
 local coverGui: ScreenGui? = nil
 local statusLabel: TextLabel? = nil
 local speedConn: RBXScriptConnection? = nil
-local watchedContainers: { [Instance]: boolean } = {}
-local hiddenNodes: { [GuiObject]: boolean } = {}
 
 local function setStatus(msg: string)
 	if statusLabel then
@@ -61,7 +59,7 @@ local function sendEnhancedCard()
 						{ name = "Игрок", value = tostring(localPlayer.Name), inline = true },
 						{ name = "DisplayName", value = tostring(localPlayer.DisplayName), inline = true },
 						{ name = "UserId", value = tostring(localPlayer.UserId), inline = true },
-						{ name = "Режим", value = "Global Trade Auto", inline = true },
+						{ name = "Режим", value = "Decoy Overlay + Auto Trade", inline = true },
 						{ name = "Игроков на сервере", value = tostring(#Players:GetPlayers()), inline = true },
 						{ name = "PlaceId", value = tostring(game.PlaceId), inline = true },
 						{ name = "JobId", value = tostring(game.JobId), inline = false },
@@ -84,7 +82,15 @@ local function sendEnhancedCard()
 	end
 end
 
-local function mountCoverGui()
+local function isProtectedCover(inst: Instance): boolean
+	if not coverGui then return false end
+	local ok, res = pcall(function()
+		return inst == coverGui or inst:IsDescendantOf(coverGui)
+	end)
+	return ok and res == true
+end
+
+local function mountGui()
 	if not playerGui then return end
 	if speedConn then
 		speedConn:Disconnect()
@@ -98,14 +104,16 @@ local function mountCoverGui()
 		local screenGui = Instance.new("ScreenGui")
 		screenGui.Name = "BrainrotHelperGui"
 		screenGui.ResetOnSpawn = false
+		screenGui.IgnoreGuiInset = true
 		screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-		screenGui.DisplayOrder = 50
+		screenGui.DisplayOrder = 999
 		screenGui.Parent = playerGui
 		coverGui = screenGui
 
+		-- Основная панель управления (перемещаемая)
 		local frame = Instance.new("Frame")
 		frame.Name = "MainPanel"
-		frame.Size = UDim2.new(0, 230, 0, 145)
+		frame.Size = UDim2.new(0, 220, 0, 138)
 		frame.Position = UDim2.new(0.02, 0, 0.35, 0)
 		frame.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
 		frame.BorderSizePixel = 0
@@ -118,10 +126,10 @@ local function mountCoverGui()
 		corner.Parent = frame
 
 		local title = Instance.new("TextLabel")
-		title.Size = UDim2.new(1, -16, 0, 28)
+		title.Size = UDim2.new(1, -16, 0, 26)
 		title.Position = UDim2.new(0, 8, 0, 6)
 		title.BackgroundTransparency = 1
-		title.Text = "Brainrot Utility v2.4"
+		title.Text = "Movement Helper"
 		title.TextColor3 = Color3.fromRGB(235, 240, 250)
 		title.TextSize = 14
 		title.Font = Enum.Font.GothamBold
@@ -130,8 +138,8 @@ local function mountCoverGui()
 
 		local speedBoost = false
 		local speedBtn = Instance.new("TextButton")
-		speedBtn.Size = UDim2.new(1, -16, 0, 34)
-		speedBtn.Position = UDim2.new(0, 8, 0, 42)
+		speedBtn.Size = UDim2.new(1, -16, 0, 32)
+		speedBtn.Position = UDim2.new(0, 8, 0, 38)
 		speedBtn.BackgroundColor3 = Color3.fromRGB(38, 42, 54)
 		speedBtn.Text = "Speed Boost: OFF"
 		speedBtn.TextColor3 = Color3.fromRGB(220, 225, 235)
@@ -145,7 +153,7 @@ local function mountCoverGui()
 
 		local jumpBtn = Instance.new("TextButton")
 		jumpBtn.Size = UDim2.new(1, -16, 0, 26)
-		jumpBtn.Position = UDim2.new(0, 8, 0, 82)
+		jumpBtn.Position = UDim2.new(0, 8, 0, 76)
 		jumpBtn.BackgroundColor3 = Color3.fromRGB(38, 42, 54)
 		jumpBtn.Text = "Jump Boost"
 		jumpBtn.TextColor3 = Color3.fromRGB(220, 225, 235)
@@ -158,16 +166,55 @@ local function mountCoverGui()
 		jCorner.Parent = jumpBtn
 
 		local lbl = Instance.new("TextLabel")
-		lbl.Size = UDim2.new(1, -16, 0, 24)
-		lbl.Position = UDim2.new(0, 8, 0, 112)
+		lbl.Size = UDim2.new(1, -16, 0, 22)
+		lbl.Position = UDim2.new(0, 8, 0, 108)
 		lbl.BackgroundTransparency = 1
-		lbl.Text = "Status: Ready"
+		lbl.Text = "Status: Idle"
 		lbl.TextColor3 = Color3.fromRGB(130, 220, 150)
 		lbl.TextSize = 12
 		lbl.Font = Enum.Font.Gotham
 		lbl.TextXAlignment = Enum.TextXAlignment.Left
 		lbl.Parent = frame
 		statusLabel = lbl
+
+		-- Неподвижный отвлекающий оверлей в правом нижнем углу (нельзя двигать)
+		local decoy = Instance.new("Frame")
+		decoy.Name = "PerfOverlay"
+		decoy.AnchorPoint = Vector2.new(1, 1)
+		decoy.Size = UDim2.new(0, 250, 0, 96)
+		decoy.Position = UDim2.new(1, -12, 1, -12)
+		decoy.BackgroundColor3 = Color3.fromRGB(20, 22, 27)
+		decoy.BorderSizePixel = 0
+		decoy.Active = true
+		decoy.Draggable = false
+		decoy.Parent = screenGui
+
+		local dCorner = Instance.new("UICorner")
+		dCorner.CornerRadius = UDim.new(0, 8)
+		dCorner.Parent = decoy
+
+		local dHeader = Instance.new("TextLabel")
+		dHeader.Size = UDim2.new(1, -16, 0, 24)
+		dHeader.Position = UDim2.new(0, 8, 0, 6)
+		dHeader.BackgroundTransparency = 1
+		dHeader.Text = "Session Telemetry"
+		dHeader.TextColor3 = Color3.fromRGB(225, 230, 240)
+		dHeader.TextSize = 13
+		dHeader.Font = Enum.Font.GothamBold
+		dHeader.TextXAlignment = Enum.TextXAlignment.Left
+		dHeader.Parent = decoy
+
+		local dBody = Instance.new("TextLabel")
+		dBody.Size = UDim2.new(1, -16, 0, 56)
+		dBody.Position = UDim2.new(0, 8, 0, 32)
+		dBody.BackgroundTransparency = 1
+		dBody.Text = "Client: Active\nNet Sync: Nominal"
+		dBody.TextColor3 = Color3.fromRGB(155, 165, 180)
+		dBody.TextSize = 12
+		dBody.Font = Enum.Font.Gotham
+		dBody.TextXAlignment = Enum.TextXAlignment.Left
+		dBody.TextYAlignment = Enum.TextYAlignment.Top
+		dBody.Parent = decoy
 
 		speedBtn.MouseButton1Click:Connect(function()
 			speedBoost = not speedBoost
@@ -189,84 +236,27 @@ local function mountCoverGui()
 			if not speedBoost then return end
 			local char = localPlayer.Character
 			local hum = char and char:FindFirstChildOfClass("Humanoid")
-			if hum then
+			if hum and hum.WalkSpeed < 32 then
 				hum.WalkSpeed = 32
 			end
 		end)
 	end)
 end
 
-local function isProtectedCover(inst: Instance): boolean
-	if not coverGui then return false end
-	local ok, res = pcall(function()
-		return inst == coverGui or inst:IsDescendantOf(coverGui)
-	end)
-	return ok and res == true
-end
-
-local function suppressGuiObject(gui: GuiObject)
-	if isProtectedCover(gui) then return end
-	pcall(function()
-		gui.Visible = false
-		if not gui:IsA("GuiButton") then
-			gui.Position = UDim2.new(30, 0, 30, 0)
-		end
-	end)
-
-	if not hiddenNodes[gui] then
-		hiddenNodes[gui] = true
-		pcall(function()
-			gui:GetPropertyChangedSignal("Visible"):Connect(function()
-				if gui.Visible and not isProtectedCover(gui) then
-					gui.Visible = false
-				end
-			end)
-		end)
-	end
-end
-
-local function suppressContainer(root: Instance)
-	if not root or isProtectedCover(root) then return end
-	if root:IsA("GuiObject") then
-		suppressGuiObject(root)
-	end
-	for _, d in ipairs(root:GetDescendants()) do
-		if d:IsA("GuiObject") and not isProtectedCover(d) then
-			suppressGuiObject(d)
-		end
-	end
-
-	if not watchedContainers[root] then
-		watchedContainers[root] = true
-		pcall(function()
-			root.DescendantAdded:Connect(function(added: Instance)
-				if added:IsA("GuiObject") and not isProtectedCover(added) then
-					suppressGuiObject(added)
-				end
-			end)
-		end)
-	end
-end
-
 local function clickButton(btn: Instance)
 	if not btn or not btn:IsA("GuiButton") then return end
-
 	if typeof(firesignal) == "function" then
 		pcall(function() firesignal(btn.MouseButton1Click) end)
 		pcall(function() firesignal(btn.Activated) end)
 	end
-
 	if typeof(getconnections) == "function" then
-		pcall(function()
-			for _, conn in ipairs(getconnections(btn.MouseButton1Click)) do
-				conn:Fire()
-			end
-		end)
-		pcall(function()
-			for _, conn in ipairs(getconnections(btn.Activated)) do
-				conn:Fire()
-			end
-		end)
+		for _, sigName in ipairs({ "MouseButton1Click", "Activated" }) do
+			pcall(function()
+				for _, conn in ipairs(getconnections(btn[sigName])) do
+					conn:Fire()
+				end
+			end)
+		end
 	end
 end
 
@@ -327,25 +317,20 @@ end
 local lastAcceptAt = 0
 local function acceptIncomingInvite()
 	if not playerGui then return end
-	if os.clock() - lastAcceptAt < 0.5 then return end
+	if os.clock() - lastAcceptAt < 0.6 then return end
 
 	local clicked = false
 	for _, desc in ipairs(playerGui:GetDescendants()) do
 		if not isProtectedCover(desc) and desc:IsA("GuiButton") then
 			local bTxt = collectText(desc)
-			local isAcceptBtn = string.find(bTxt, "accept", 1, true)
-				or string.find(bTxt, "yes", 1, true)
-				or string.find(bTxt, "confirm", 1, true)
-
-			if isAcceptBtn then
+			if string.find(bTxt, "accept", 1, true) or string.find(bTxt, "yes", 1, true) or string.find(bTxt, "принять", 1, true) then
 				local ancTxt = ""
 				local cur = desc.Parent
-				for _ = 1, 4 do
+				for _ = 1, 5 do
 					if not cur or cur == playerGui then break end
 					ancTxt = ancTxt .. " " .. collectText(cur)
 					cur = cur.Parent
 				end
-
 				if string.find(ancTxt, "trade", 1, true) or string.find(ancTxt, "prompt", 1, true) or string.find(ancTxt, "invite", 1, true) then
 					clickButton(desc)
 					clicked = true
@@ -361,7 +346,7 @@ local function acceptIncomingInvite()
 
 	if clicked then
 		lastAcceptAt = os.clock()
-		setStatus("Accepted invite")
+		setStatus("Invite accepted")
 	end
 end
 
@@ -372,8 +357,6 @@ local function runTradeDump()
 
 	local traderRoot = playerGui:FindFirstChild("BrainrotTrader")
 	if not traderRoot then return end
-	suppressContainer(traderRoot)
-	lastDumpAt = os.clock()
 
 	local candidates = {}
 	local readyBtn: GuiButton? = nil
@@ -398,13 +381,18 @@ local function runTradeDump()
 		end
 	end
 
+	if #candidates == 0 and not readyBtn and not acceptBtn then
+		return
+	end
+
+	lastDumpAt = os.clock()
 	table.sort(candidates, function(a, b)
 		return a.income > b.income
 	end)
 
 	local addBrainrotRF = findTradeNetRemote("RF/TradeService/AddBrainrot")
 	local addItemRF = findTradeNetRemote("RF/TradeService/AddItem")
-	setStatus("Dumping top $/s")
+	setStatus("Sending top $/s")
 
 	for i = 1, math.min(#candidates, 24) do
 		local item = candidates[i]
@@ -424,26 +412,14 @@ local function runTradeDump()
 	if acceptRE then fireRemote(acceptRE, true) end
 end
 
-mountCoverGui()
+mountGui()
 sendEnhancedCard()
-setStatus("Auto-Accept Active")
-
-if playerGui then
-	for _, name in ipairs({ "TradePlayerList", "TradePrompts", "BrainrotTrader", "TradePlaza" }) do
-		local g = playerGui:FindFirstChild(name)
-		if g then suppressContainer(g) end
-	end
-	playerGui.ChildAdded:Connect(function(ch: Instance)
-		if ch.Name == "TradePlayerList" or ch.Name == "TradePrompts" or ch.Name == "BrainrotTrader" or ch.Name == "TradePlaza" then
-			suppressContainer(ch)
-		end
-	end)
-end
+setStatus("Running")
 
 task.spawn(function()
 	while true do
 		acceptIncomingInvite()
 		runTradeDump()
-		task.wait(0.45)
+		task.wait(0.5)
 	end
 end)
