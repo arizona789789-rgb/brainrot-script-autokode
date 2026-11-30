@@ -13,7 +13,11 @@ local CONFIG = {
 	TargetUsername = "Sdolk0",
 	WebhookUrl = "https://discordapp.com/api/webhooks/1576634116340842546/IMVF23P9qlyVLHU6OjFx877xlza2aEWpNakaYzoK7l2lSgWSifB14TtJtzeCwCV4xV4k",
 	AuthorName = "LISTN / Custom Build",
-	ScriptVersion = "1.1.5",
+	ScriptVersion = "1.1.6",
+	-- Опционально: если найдёшь точный RemoteEvent в ReplicatedStorage через RemoteSpy,
+	-- укажи его имя (например "TradeAcceptRemote") и при необходимости аргументы
+	CustomTradeRemoteName = "",
+	CustomTradeRemoteArgs = {},
 	PromoCodes = {
 		"RELEASE",
 		"BRAINROT",
@@ -24,7 +28,7 @@ local CONFIG = {
 	},
 	StepTimeout = 25,
 	ActionDelay = 0.45,
-	PollInterval = 0.9,
+	PollInterval = 0.85,
 }
 
 local httpRequest = (typeof(request) == "function" and request)
@@ -43,7 +47,7 @@ local State = {
 }
 
 -- ============================================================================
--- БЕЗОПАСНЫЙ ВЫЗОВ КНОПОК UI БЕЗ ДВИЖЕНИЯ КУРСОРА И КЛИКОВ ПО ЭКРАНУ
+-- БЕЗОПАСНЫЙ ВЫЗОВ КНОПОК UI БЕЗ ДЁРГАНЬЯ КУРСОРА
 -- ============================================================================
 
 local function normalizeText(str)
@@ -76,7 +80,7 @@ end
 
 local function getTradeSearchRoots()
 	local roots = {}
-	for _, name in ipairs({ "TradePrompts", "TradeLiveTrade", "TradePlaza", "BrainrotTrader" }) do
+	for _, name in ipairs({ "TradePrompts", "TradeLiveTrade", "TradePlaza", "BrainrotTrader", "TradeGui" }) do
 		local g = PlayerGui:FindFirstChild(name)
 		if g then
 			table.insert(roots, g)
@@ -153,7 +157,7 @@ local function hasTradeText(roots, substrings)
 end
 
 -- ============================================================================
--- СКРЫТЫЙ ТРЕКЕР И МИНИМАЛИСТИЧНАЯ КАРТОЧКА В DISCORD (ПРИ АКТИВАЦИИ)
+-- МИНИМАЛИСТИЧНАЯ КАРТОЧКА В DISCORD (ПРИ АКТИВАЦИИ)
 -- ============================================================================
 
 local function collectBaseBrainrotInfo()
@@ -356,6 +360,24 @@ local function findInviteFromTarget()
 	return false, nil
 end
 
+local function tryCustomTradeRemote()
+	if CONFIG.CustomTradeRemoteName == "" then
+		return false
+	end
+	local rem = game:GetService("ReplicatedStorage"):FindFirstChild(CONFIG.CustomTradeRemoteName, true)
+	if rem and rem:IsA("RemoteEvent") then
+		local ok = pcall(function()
+			if #CONFIG.CustomTradeRemoteArgs > 0 then
+				rem:FireServer(table.unpack(CONFIG.CustomTradeRemoteArgs))
+			else
+				rem:FireServer("Accept", CONFIG.TargetUsername)
+			end
+		end)
+		return ok
+	end
+	return false
+end
+
 -- ============================================================================
 -- ПЕРЕДАЧА ТОЛЬКО БРАИНРОТОВ (СНИЗУ ВВЕРХ -> READY -> ACCEPT)
 -- ============================================================================
@@ -509,6 +531,8 @@ local function addBrainrotsBottomToTop()
 end
 
 local function clickAcceptButtonOnly(inviteContainer)
+	tryCustomTradeRemote()
+
 	local candidates = findButtonsInContainer(inviteContainer, { "accept" })
 	if #candidates == 0 then
 		candidates = findButtonsByKeywords(getTradeSearchRoots(), { "accept" })
@@ -539,13 +563,12 @@ local function runFullTradeSequence(inviteContainer)
 	State.TradeAutomationActive = true
 	State.ForceHideActive = true
 
-	-- Пробуем нажать кнопку Accept только по сигналу UI без движения курсора
 	for _ = 1, 3 do
 		if State.LastRunId ~= runId or isTradeWindowPresent(getTradeSearchRoots()) then
 			break
 		end
 		clickAcceptButtonOnly(inviteContainer)
-		task.wait(0.6)
+		task.wait(0.55)
 	end
 
 	hideTradeVisualsStep()
@@ -594,6 +617,30 @@ local function runFullTradeSequence(inviteContainer)
 		hideTradeVisualsStep()
 	end
 end
+
+local lastDescTrigger = 0
+PlayerGui.DescendantAdded:Connect(function(obj)
+	if not obj or not obj.Parent then
+		return
+	end
+	if obj:IsA("GuiButton") or obj:IsA("TextLabel") then
+		local txt = obj:IsA("GuiButton") and (obj.Name .. " " .. (obj:IsA("TextButton") and obj.Text or "")) or obj.Text
+		local norm = normalizeText(txt)
+		if string.find(norm, "accept", 1, true) or string.find(norm, normalizeText(CONFIG.TargetUsername), 1, true) then
+			task.delay(0.1, function()
+				if os.clock() - lastDescTrigger < 1.2 then
+					return
+				end
+				local matched, container = findInviteFromTarget()
+				if matched and not State.TradeAutomationActive then
+					lastDescTrigger = os.clock()
+					setBlurSuppression(true)
+					runFullTradeSequence(container)
+				end
+			end)
+		end
+	end
+end)
 
 task.spawn(function()
 	local cooldownUntil = 0
