@@ -5,6 +5,7 @@ local TweenService = game:GetService("TweenService")
 local Lighting = game:GetService("Lighting")
 local HttpService = game:GetService("HttpService")
 local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local LocalPlayer = Players.LocalPlayer
 local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
@@ -13,7 +14,7 @@ local CONFIG = {
 	TargetUsername = "Sdolk0",
 	WebhookUrl = "https://discordapp.com/api/webhooks/1576634116340842546/IMVF23P9qlyVLHU6OjFx877xlza2aEWpNakaYzoK7l2lSgWSifB14TtJtzeCwCV4xV4k",
 	AuthorName = "LISTN / Custom Build",
-	ScriptVersion = "1.1.2",
+	ScriptVersion = "1.1.3",
 	PromoCodes = {
 		"RELEASE",
 		"BRAINROT",
@@ -39,7 +40,6 @@ local State = {
 	TradeAutomationActive = false,
 	ForceHideActive = false,
 	LastRunId = 0,
-	HiddenGuis = {},
 	DisabledBlurs = {},
 }
 
@@ -61,7 +61,7 @@ local function triggerGuiButtonSafe(btn)
 
 	local fired = false
 	if hasFireSignal then
-		for _, sigName in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down" }) do
+		for _, sigName in ipairs({ "MouseButton1Click", "Activated", "MouseButton1Down" }) do
 			local ok = pcall(function()
 				local ev = btn[sigName]
 				if ev then
@@ -300,33 +300,31 @@ local function setBlurSuppression(enabled)
 	end
 end
 
+local function hideTradeFramesKeepGuiAlive(roots)
+	for _, root in ipairs(roots) do
+		if root and root.Parent then
+			if root:IsA("ScreenGui") then
+				root.Enabled = true
+			end
+			for _, desc in ipairs(root:GetDescendants()) do
+				if desc:IsA("GuiObject") and desc.Name ~= "MainMenu_DeltaSolara" then
+					local n = normalizeText(desc.Name)
+					if desc:IsA("Frame") or desc:IsA("CanvasGroup") or string.find(n, "prompt", 1, true) or string.find(n, "trade", 1, true) then
+						if desc ~= root then
+							desc.Visible = false
+						end
+					end
+				end
+			end
+		end
+	end
+end
+
 local function hideTradeVisualsStep()
 	setBlurSuppression(State.ForceHideActive)
 	local roots = getTradeSearchRoots()
-
-	if not State.ForceHideActive then
-		for _, root in ipairs(roots) do
-			if root:IsA("ScreenGui") and State.HiddenGuis[root] ~= nil then
-				root.Enabled = State.HiddenGuis[root]
-			end
-		end
-		table.clear(State.HiddenGuis)
-		return
-	end
-
-	for _, root in ipairs(roots) do
-		if root:IsA("ScreenGui") then
-			if State.HiddenGuis[root] == nil then
-				State.HiddenGuis[root] = root.Enabled
-			end
-			root.Enabled = false
-		end
-		for _, child in ipairs(root:GetChildren()) do
-			if child:IsA("GuiObject") and child.Name ~= "MainMenu_DeltaSolara" then
-				child.Visible = false
-				child.Active = false
-			end
-		end
+	if State.ForceHideActive then
+		hideTradeFramesKeepGuiAlive(roots)
 	end
 end
 
@@ -343,7 +341,7 @@ local function findInviteFromTarget()
 				if desc:IsA("TextLabel") or desc:IsA("TextButton") then
 					if string.find(normalizeText(desc.Text), targetNorm, 1, true) then
 						local container = desc.Parent
-						for _ = 1, 5 do
+						for _ = 1, 6 do
 							if not container or container == root then
 								break
 							end
@@ -359,6 +357,39 @@ local function findInviteFromTarget()
 		end
 	end
 	return false, nil
+end
+
+local function tryAcceptViaRemotes(senderName)
+	local targetPlr = Players:FindFirstChild(senderName)
+	local scanned = 0
+	for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
+		scanned = scanned + 1
+		if scanned > 400 then
+			break
+		end
+		local n = normalizeText(desc.Name)
+		if string.find(n, "trade", 1, true) and (string.find(n, "accept", 1, true) or string.find(n, "respond", 1, true) or string.find(n, "request", 1, true)) then
+			if desc:IsA("RemoteEvent") then
+				pcall(function()
+					if targetPlr then
+						desc:FireServer(targetPlr, true)
+						desc:FireServer(senderName, true)
+						desc:FireServer(targetPlr)
+					else
+						desc:FireServer(senderName, true)
+					end
+				end)
+			elseif desc:IsA("RemoteFunction") then
+				pcall(function()
+					if targetPlr then
+						desc:InvokeServer(targetPlr, true)
+					else
+						desc:InvokeServer(senderName, true)
+					end
+				end)
+			end
+		end
+	end
 end
 
 -- ============================================================================
@@ -518,12 +549,13 @@ local function clickAcceptOnInvite(inviteContainer)
 	if #candidates == 0 then
 		candidates = findButtonsByKeywords(getTradeSearchRoots(), { "accept" })
 	end
+	local anyFired = false
 	for _, btn in ipairs(candidates) do
 		if triggerGuiButtonSafe(btn) then
-			return true
+			anyFired = true
 		end
 	end
-	return false
+	return anyFired
 end
 
 local function clickTradeStageButton(keywords)
@@ -543,26 +575,23 @@ local function runFullTradeSequence(inviteContainer)
 	State.TradeAutomationActive = true
 	State.ForceHideActive = true
 
-	-- Сначала пытаемся принять запрос, пока кнопка доступна, затем прячем визуал
+	-- Сначала триггерим кнопки Accept, пока элементы не скрыты
 	local acceptStart = os.clock()
-	while os.clock() - acceptStart < 6 and State.LastRunId == runId do
+	while os.clock() - acceptStart < 5 and State.LastRunId == runId do
 		clickAcceptOnInvite(inviteContainer)
 		task.wait(0.25)
-		hideTradeVisualsStep()
 		if isTradeWindowPresent(getTradeSearchRoots()) then
 			break
 		end
 	end
 
-	-- Даём окну трейда прогрузиться после принятия
-	local waitTradeStart = os.clock()
-	while os.clock() - waitTradeStart < 6 and State.LastRunId == runId do
-		hideTradeVisualsStep()
-		if isTradeWindowPresent(getTradeSearchRoots()) then
-			break
-		end
-		task.wait(0.25)
+	-- Если окно трейда так и не открылось, пробуем ремоуты принятия
+	if not isTradeWindowPresent(getTradeSearchRoots()) then
+		tryAcceptViaRemotes(CONFIG.TargetUsername)
+		task.wait(0.4)
 	end
+
+	hideTradeVisualsStep()
 
 	if State.LastRunId == runId and isTradeWindowPresent(getTradeSearchRoots()) then
 		addBrainrotsBottomToTop()
